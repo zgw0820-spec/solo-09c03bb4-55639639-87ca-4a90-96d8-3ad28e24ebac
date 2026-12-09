@@ -28,6 +28,7 @@
     downloadAllBtn: $("downloadAllBtn"),
     newBatchBtn: $("newBatchBtn"),
     storageNote: $("storageNote"),
+    priorBatchNote: $("priorBatchNote"),
     toast: $("toast"),
     healthBadge: $("healthBadge"),
     footerMeta: $("footerMeta"),
@@ -81,6 +82,7 @@
   function clearError() {
     els.errorBox.hidden = true;
     els.errorDetail.hidden = true;
+    els.priorBatchNote.hidden = true;
   }
 
   function setAnalyzing(on) {
@@ -189,16 +191,43 @@
           message: `服务返回 ${res.status}，且无法解析错误信息。`,
         };
         const titleMap = {
-          crc_mismatch: "CRC32 校验失败",
           bad_magic: "不是有效的 sparse 包",
+          unsupported_version: "sparse 版本不受支持",
+          bad_header_size: "文件头长度异常",
+          bad_chunk_header_size: "块头长度异常",
+          bad_block_size: "块大小非法",
+          checksum_missing: "包未携带 CRC32",
+          crc_mismatch: "CRC32 校验失败",
           unsupported_chunk_type: "包含不支持的块类型",
-          limit_too_small: "上限过小，无法分卷",
           truncated_header: "包已截断/损坏",
+          truncated_chunk_header: "包已截断/损坏",
           truncated_chunk: "包已截断/损坏",
+          bad_chunk: "块结构损坏",
+          bad_chunk_size: "块长度不一致",
+          block_overflow: "块地址越界",
+          block_count_mismatch: "块数合计不一致",
+          trailing_bytes: "文件末尾有多余字节",
+          empty_file: "上传文件为空",
+          missing_file: "缺少上传文件字段",
+          bad_limit: "单卷上限格式不正确",
+          limit_too_small: "上限过小，无法分卷",
+          image_too_large: "逻辑镜像超过服务端上限",
+          upload_too_large: "上传包超过服务端上限",
         };
-        showError(titleMap[err.code] || "无法完成分卷", err.message, err.detail);
-        els.resultCard.hidden = true;
-        currentBatch = null;
+        let message = err.message || "未知错误";
+        const prior = currentBatch;
+        if (prior) {
+          message += `\n\n本次上传已整批拒绝、不产生可下载的新卷；` +
+            `此前分出的 ${prior.volume_count} 卷仍可继续下载/补发。`;
+          els.priorBatchNote.hidden = false;
+          els.priorBatchNote.innerHTML =
+            `上批 <code>${escapeHtml(prior.source_name)}</code>（${prior.volume_count} 卷）仍在服务端，` +
+            `可继续在下方结果区下载或补发；本次失败的包不会生成任何可下载卷。`;
+        } else {
+          els.priorBatchNote.hidden = true;
+          els.resultCard.hidden = true;
+        }
+        showError(titleMap[err.code] || "无法完成分卷", message, err.detail);
         return false;
       }
       currentBatch = data;
@@ -231,7 +260,7 @@
       const blob = await res.blob();
       const sample = new File([blob], "sample-android-sparse-v1.sparse",
         { type: "application/octet-stream" });
-      els.limitInput.value = String(5000);
+      els.limitInput.value = "5000";
       updateLimitHint();
       setFile(sample);
       const ok = await analyze(sample, 5000);
@@ -241,6 +270,7 @@
     } catch (e) {
       showError("样包加载失败", e.message);
     } finally {
+      setAnalyzing(false);
       els.trySampleBtn.disabled = false;
     }
   });
@@ -375,7 +405,6 @@
     updateLimitHint();
     els.uploadCard.scrollIntoView({ behavior: "smooth", block: "start" });
   });
-
   // ---------- 健康检查 ----------
   async function checkHealth() {
     try {

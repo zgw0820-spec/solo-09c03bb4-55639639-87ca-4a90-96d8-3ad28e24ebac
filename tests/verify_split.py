@@ -326,11 +326,115 @@ def test_file_level_crc_compat() -> None:
           f"识别文件级 CRC 方案={img.checksum_scheme}")
 
 
+def test_fast_crc_path() -> None:
+    print("\n[5] 快路径 CRC32 与逐字节 zlib.crc32 等价")
+    import random
+    rng = random.Random(20261209)
+    for _ in range(500):
+        length = rng.randint(0, 200000)
+        state = rng.getrandbits(32)
+        check(sp._crc_zeros(length, state) == zlib.crc32(b"\x00" * length, state),
+              f"零区间长度 {length} 快路径 == 逐字节")
+        pattern = bytes(rng.getrandbits(8) for _ in range(4))
+        expanded = (pattern * (length // 4 + 1))[:length]
+        check(sp._crc_repeated(pattern, length, state)
+              == zlib.crc32(expanded, state),
+              f"FILL 长度 {length} 快路径 == 逐字节")
+
+    # 512 MiB 级零区间/重复区间不必展开：用逐字节结果分片累计对照
+    length = 512 * 1024 * 1024
+    piece = b"\x00" * (4 * 1024 * 1024)
+    legacy = 0
+    remaining = length
+    while remaining:
+        n = min(remaining, len(piece))
+        legacy = zlib.crc32(piece[:n], legacy)
+        remaining -= n
+    check(sp._crc_zeros(length, 0) == legacy & 0xFFFFFFFF,
+          "512 MiB 零区间快路径 == 逐字节累计 CRC32")
+
+    pattern = struct.pack("<I", 0xAABBCCDD)
+    repeat_piece = pattern * (len(piece) // 4)
+    legacy = 0
+    remaining = length
+    while remaining:
+        n = min(remaining, len(repeat_piece))
+        legacy = zlib.crc32(repeat_piece[:n], legacy)
+        remaining -= n
+    check(sp._crc_repeated(pattern, length, 0) == legacy & 0xFFFFFFFF,
+          "512 MiB FILL 区间快路径 == 逐字节累计 CRC32")
+
+
+def make_big_sparse_package(blk: int = 4096, total_blocks: int = 131072) -> tuple[bytes, list[tuple]]:
+    """构造 512 MiB 逻辑长度、文件仅数十 KiB 的 RAW/FILL/DONT_CARE 混合包。
+
+    布局：8 个单块 RAW 均匀分散，其间用 FILL / DONT_CARE 块填充。
+    """
+    raw_positions = [0, 17000, 34000, 51000, 68000, 85000, 102000, 119000]
+    out = bytearray()
+    specs: list[tuple] = []
+    crc = 0
+
+    def add(ctype: int, count: int, payload: bytes | None) -> None:
+        nonlocal crc
+        if ctype == sp.CHUNK_RAW:
+            out.extend(sp.CHUNK_STRUCT.pack(ctype, 0, count, 12 + len(payload)))
+            out.extend(payload)
+            crc = zlib.crc32(payload, crc)
+        elif ctype == sp.CHUNK_FILL:
+            out.extend(sp.CHUNK_STRUCT.pack(ctype, 0, count, 12 + 4))
+            out.extend(payload)
+            crc = zlib.crc32(payload * (count * blk // 4), crc)
+        else:
+            out.extend(sp.CHUNK_STRUCT.pack(ctype, 0, count, 12))
+            crc = sp._crc_zeros(count * blk, crc)
+        specs.append((ctype, count, payload))
+
+    for idx, pos in enumerate(raw_positions):
+        add(sp.CHUNK_RAW, 1, bytes((j * 31 + idx * 7 + (j >> 8)) & 0xFF for j in range(blk)))
+        nxt = raw_positions[idx + 1] if idx + 1 < len(raw_positions) else total_blocks
+        gap = nxt - (pos + 1)
+        fill_blocks = min(gap, 7777)
+        if fill_blocks:
+            add(sp.CHUNK_FILL, fill_blocks, struct.pack("<I", 0x11223344 + idx))
+        if gap - fill_blocks:
+            add(sp.CHUNK_DONT_CARE, gap - fill_blocks, None)
+
+    header = sp.HEADER_STRUCT.pack(
+        sp.SPARSE_MAGIC, 1, 0, sp.SPARSE_HEADER_SIZE, sp.CHUNK_HEADER_SIZE,
+        blk, total_blocks, len(specs), crc & 0xFFFFFFFF)
+    return bytes(header + out), specs
+
+
+def test_large_small_file_workload() -> None:
+    print("\n[6] 512 MiB 逻辑 / 小文件混合包：分 8 卷（上限 5000 B）")
+    pkg, specs = make_big_sparse_package()
+    check(len(pkg) < 64 * 1024, f"上传包 {len(pkg)} B < 64 KiB")
+    img = sp.parse_sparse(pkg)
+    check(img.logical_size == 512 * 1024 * 1024, "逻辑长度 512 MiB")
+    check({sp.chunk_type_name(t) for t, _, _ in specs} == {"RAW", "FILL", "DONT_CARE"},
+          "包含 RAW / FILL / DONT_CARE 三种块")
+    plans = sp.plan_volumes(img, 5000)
+    check(len(plans) == 8, f"分为 {len(plans)} 卷")
+    check(all(p.size <= 5000 for p in plans), "每卷 ≤ 5000 B")
+    check([p.size for p in plans] == [4176, 4188, 4188, 4188, 4188, 4188, 4188, 4176],
+          f"每卷精确字节数（与旧版算法一致）：{[p.size for p in plans]}")
+    vols = [sp.render_volume(img, p) for p in plans]
+    verify_partition(img, 5000, plans, vols)
+
+    # 首次下载任一卷的渲染结果与多次渲染一致
+    for idx in (0, 3, 7):
+        check(sp.render_volume(img, plans[idx]) == vols[idx],
+              f"卷 {idx} 重复渲染字节一致（可补发）")
+
+
 if __name__ == "__main__":
     test_sample()
     test_custom()
     test_error_paths()
     test_file_level_crc_compat()
+    test_fast_crc_path()
+    test_large_small_file_workload()
     print(f"\n==== 共 {CHECKS} 项检查，失败 {len(FAILURES)} 项 ====")
     if FAILURES:
         for f in FAILURES:

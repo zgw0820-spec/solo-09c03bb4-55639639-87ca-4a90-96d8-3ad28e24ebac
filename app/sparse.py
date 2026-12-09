@@ -48,8 +48,143 @@ HEADER_STRUCT = struct.Struct("<IHHHHIIII")   # magic, major, minor, file_hdr_sz
 CHUNK_STRUCT = struct.Struct("<HHII")         # type, reserved, chunk_sz(blocks), total_sz
 
 DEFAULT_MAX_LOGICAL_BYTES = 512 * 1024 * 1024
-_CRC_PIECE = b"\x00" * (1 << 20)              # 1 MiB 零块，用于增量 CRC
-_FILL_PIECE_BLOCKS = 1 << 18                  # 262144 个 4 字节模式 = 1 MiB
+
+# ---------------------------------------------------------------------------
+# CRC32 快速推进（O(log n)，与逐字节 zlib.crc32 结果完全一致）
+#
+# zlib.crc32(data, c) 对定长 data 是 c 的仿射函数：
+#     crc32(data, c) = L_n(c) XOR crc32(data, 0)   （L_n 为纯线性映射）
+# 其中 L_n 是“在状态后追加 n 个零字节”的线性算子。于是超长的 DONT_CARE
+# （全零）与 FILL（4 字节模式重复）无需展开成数百 MiB 字节流，只需对 L_n 做
+# 二进制幂（预计算 2^k 字节的矩阵）即可。多项式为 IEEE 802.3（0xEDB88320）。
+# ---------------------------------------------------------------------------
+
+def _mat_apply_slow(mat: list[int], vector: int) -> int:
+    """32×32 GF(2) 矩阵（按行压缩存储）乘以 32 位向量（构造期使用）。"""
+    out = 0
+    i = 0
+    v = vector & 0xFFFFFFFF
+    while v:
+        if v & 1:
+            out ^= mat[i]
+        v >>= 1
+        i += 1
+    return out
+
+
+def _mat_square(mat: list[int]) -> list[int]:
+    return [_mat_apply_slow(mat, row) for row in mat]
+
+
+def _mat_table(mat: list[int]) -> list[list[int]]:
+    """把矩阵摊成 4×256 字节查表：tab[p][b] = mat 作用在 (b << 8p) 上的像。"""
+    tabs: list[list[int]] = []
+    for p in range(4):
+        tab = [0] * 256
+        for v in range(1, 256):
+            low = v & -v
+            tab[v] = tab[v ^ low] ^ mat[p * 8 + low.bit_length() - 1]
+        tabs.append(tab)
+    return tabs
+
+
+def _mat_apply(mat: list[int], vector: int, table: list[list[int]] | None = None) -> int:
+    """32×32 GF(2) 矩阵乘以 32 位向量：4 次字节查表，O(1)。"""
+    tabs = table if table is not None else _mat_table(mat)
+    v = vector & 0xFFFFFFFF
+    return (tabs[0][v & 0xFF] ^ tabs[1][(v >> 8) & 0xFF]
+            ^ tabs[2][(v >> 16) & 0xFF] ^ tabs[3][v >> 24])
+
+
+_ZERO_BYTE_CRC = zlib.crc32(b"\x00", 0)
+
+# _CRC_MAT[k] = 追加 2^k 个零字节的纯线性算子（k=0 即 1 个字节）
+# 构造：单字节算子对基向量的像 = crc32(一个零字节, e_i) XOR crc32(一个零字节, 0)
+_CRC_MAT: list[list[int]] = [[
+    (zlib.crc32(b"\x00", 1 << i) ^ _ZERO_BYTE_CRC) & 0xFFFFFFFF
+    for i in range(32)
+]]
+
+# _CRC_TAB[k] = _CRC_MAT[k] 的 4×256 项字节查表
+_CRC_TAB: list[list[list[int]]] = [_mat_table(_CRC_MAT[0])]
+
+# _ZERO_CRC[k] = crc32(2^k 个零字节, 0)
+_ZERO_CRC: list[int] = [_ZERO_BYTE_CRC]
+
+for _k in range(1, 64):  # 2^63 字节，足以覆盖任何 u64 长度
+    _prev = _CRC_MAT[_k - 1]
+    _CRC_MAT.append(_mat_square(_prev))
+    _CRC_TAB.append(_mat_table(_CRC_MAT[_k]))
+    _prev_zero = _ZERO_CRC[_k - 1]
+    _ZERO_CRC.append(_mat_apply(_prev, _prev_zero, _CRC_TAB[_k - 1]) ^ _prev_zero)
+
+del _k, _prev, _prev_zero, _mat_square
+
+
+def _crc_advance(crc: int, length: int) -> int:
+    """L_length(crc)：在 CRC 状态后追加 length 个零字节的纯线性部分。"""
+    res = crc & 0xFFFFFFFF
+    bit = 0
+    while length:
+        if length & 1:
+            tabs = _CRC_TAB[bit]
+            res = (tabs[0][res & 0xFF] ^ tabs[1][(res >> 8) & 0xFF]
+                   ^ tabs[2][(res >> 16) & 0xFF] ^ tabs[3][res >> 24])
+        length >>= 1
+        bit += 1
+    return res
+
+
+def _crc_zeros(length: int, crc: int = 0) -> int:
+    """对 length 个零字节计算增量 CRC32，等价于逐字节 zlib.crc32（O(log n)）。"""
+    linear = crc & 0xFFFFFFFF
+    zero = 0
+    bit = 0
+    while length:
+        if length & 1:
+            tabs = _CRC_TAB[bit]
+            linear = (tabs[0][linear & 0xFF] ^ tabs[1][(linear >> 8) & 0xFF]
+                      ^ tabs[2][(linear >> 16) & 0xFF] ^ tabs[3][linear >> 24])
+            zero = (tabs[0][zero & 0xFF] ^ tabs[1][(zero >> 8) & 0xFF]
+                    ^ tabs[2][(zero >> 16) & 0xFF] ^ tabs[3][zero >> 24]) ^ _ZERO_CRC[bit]
+        length >>= 1
+        bit += 1
+    return (linear ^ zero) & 0xFFFFFFFF
+
+
+def _repeat_run_crc(pattern: bytes, repeats: int) -> int:
+    """crc32(pattern 重复 repeats 次, 0)，O(log repeats)。"""
+    if repeats <= 0:
+        return 0
+    base = zlib.crc32(pattern, 0)      # C(pattern)，长度 4
+    base_len = 4
+    res = 0
+    res_len = 0
+    m = repeats
+    while m:
+        if m & 1:
+            if res_len == 0:
+                res, res_len = base, base_len
+            else:
+                res = (_crc_advance(res, base_len) ^ base) & 0xFFFFFFFF
+                res_len += base_len
+        m >>= 1
+        if m:
+            base = (_crc_advance(base, base_len) ^ base) & 0xFFFFFFFF
+            base_len *= 2
+    return res
+
+
+def _crc_repeated(pattern: bytes, length: int, crc: int = 0) -> int:
+    """对 4 字节模式重复构成的 length 字节计算增量 CRC32（O(log n)）。"""
+    if len(pattern) != 4:
+        raise ValueError("fill pattern must be 4 bytes")
+    full = length & ~3
+    res = (_crc_advance(crc, full) ^ _repeat_run_crc(pattern, full >> 2)) & 0xFFFFFFFF
+    rem = length & 3
+    if rem:
+        res = zlib.crc32(pattern[:rem], res)
+    return res & 0xFFFFFFFF
 
 
 class SparseError(Exception):
@@ -77,30 +212,6 @@ def human_bytes(n: int) -> str:
             return f"{n:.2f} {unit}"
         n /= 1024.0
     return f"{n:.2f} TiB"
-
-
-def _crc_zeros(length: int, crc: int = 0) -> int:
-    """对 length 个零字节计算增量 CRC32。"""
-    while length >= len(_CRC_PIECE):
-        crc = zlib.crc32(_CRC_PIECE, crc)
-        length -= len(_CRC_PIECE)
-    if length:
-        crc = zlib.crc32(_CRC_PIECE[:length], crc)
-    return crc & 0xFFFFFFFF
-
-
-def _crc_repeated(pattern: bytes, length: int, crc: int = 0) -> int:
-    """对 4 字节模式重复构成的 length 字节计算增量 CRC32（length 是 4 的倍数）。"""
-    if len(pattern) != 4:
-        raise ValueError("fill pattern must be 4 bytes")
-    piece = pattern * _FILL_PIECE_BLOCKS  # 1 MiB
-    piece_len = len(piece)
-    while length >= piece_len:
-        crc = zlib.crc32(piece, crc)
-        length -= piece_len
-    if length:
-        crc = zlib.crc32(piece[:length], crc)
-    return crc & 0xFFFFFFFF
 
 
 @dataclass
@@ -444,19 +555,35 @@ class VolumePlan:
         return self.last_chunk - self.first_chunk + 1
 
 
-def _group_size(img: SparseImage, i: int, j: int) -> int:
-    """原始块连续区间 [i, j] 构成一卷时的精确文件字节数。"""
-    total = SPARSE_HEADER_SIZE
-    for k in range(i, j + 1):
-        ch = img.chunks[k]
-        total += CHUNK_HEADER_SIZE + ch.payload_len
-    start_block = img.chunks[i].block_start
-    end_block = img.chunks[j].block_start + img.chunks[j].block_count
-    if start_block > 0:
+def _chunk_file_cost(ch: Chunk) -> int:
+    """原始块在卷内占用的字节数（块头 + 规范负载）。"""
+    return CHUNK_HEADER_SIZE + ch.payload_len
+
+
+def _prefix_file_costs(img: SparseImage) -> list[int]:
+    """P[k] = 前 k 个原始块的 Σ(块头 + 负载)，供 O(1) 求组尺寸。"""
+    prefix = [0] * (len(img.chunks) + 1)
+    total = 0
+    for k, ch in enumerate(img.chunks):
+        total += _chunk_file_cost(ch)
+        prefix[k + 1] = total
+    return prefix
+
+
+def _group_size_from_prefix(img: SparseImage, prefix: list[int], i: int, j: int) -> int:
+    """原始块连续区间 [i, j] 构成一卷时的精确文件字节数（O(1)）。"""
+    total = SPARSE_HEADER_SIZE + (prefix[j + 1] - prefix[i])
+    if img.chunks[i].block_start > 0:
         total += CHUNK_HEADER_SIZE          # 卷首补齐 DONT_CARE 块头
+    end_block = img.chunks[j].block_start + img.chunks[j].block_count
     if end_block < img.total_blocks:
         total += CHUNK_HEADER_SIZE          # 卷尾补齐 DONT_CARE 块头
     return total
+
+
+def _group_size(img: SparseImage, i: int, j: int) -> int:
+    """原始块连续区间 [i, j] 构成一卷时的精确文件字节数（兼容旧调用）。"""
+    return _group_size_from_prefix(img, _prefix_file_costs(img), i, j)
 
 
 def standalone_cost(img: SparseImage, k: int) -> int:
@@ -532,14 +659,22 @@ def plan_volumes(img: SparseImage, limit: int) -> list[VolumePlan]:
             )
         return [VolumePlan(0, -1, -1, SPARSE_HEADER_SIZE, 0, 0, 0)]
 
+    prefix = _prefix_file_costs(img)
     plans: list[VolumePlan] = []
     i = 0
     while i < m:
-        j = i
-        while j + 1 < m and _group_size(img, i, j + 1) <= limit:
-            j += 1
+        # 组尺寸对 j 单调不减（每多一块至少 +12 字节块头，边界补齐头至多
+        # 抵消一次），用二分找“不超过上限的最长组”，避免 O(m²) 逐块试算。
+        lo, hi = i, m - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _group_size_from_prefix(img, prefix, i, mid) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        j = lo
 
-        size = _group_size(img, i, j)
+        size = _group_size_from_prefix(img, prefix, i, j)
         if size > limit:
             ch = img.chunks[i]
             need = standalone_cost(img, i)

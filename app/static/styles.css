@@ -212,7 +212,7 @@ main { padding: 26px 0 40px; display: flex; flex-direction: column; gap: 22px; }
 .alert-error { background: var(--err-soft); border-color: #f3b4b4; color: #8c1d1d; }
 .alert-icon { font-size: 20px; line-height: 1.4; }
 .alert-title { font-weight: 700; margin-bottom: 2px; }
-.alert-message { font-size: 13.5px; word-break: break-word; }
+.alert-message { font-size: 13.5px; word-break: break-word; white-space: pre-wrap; }
 .alert-detail {
   margin: 8px 0 0; padding: 10px 12px; max-height: 220px; overflow: auto;
   background: rgba(140, 29, 29, .07); border: 1px solid rgba(211, 47, 47, .25);
